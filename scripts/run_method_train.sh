@@ -1,79 +1,71 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# 用法: bash scripts/run_method_train.sh [NPROC] [TARGET_STEPS] [SAVE_STEPS] [EVAL_EVERY] [PATIENCE]
-# 推荐：把 `server_profile` 写到 configs/method_icsm_hsw_thermostat.yaml 中，脚本自动切换 4090 / v100x8 参数。
-NPROC=${1:-auto}
+# 用法: bash scripts/run_method_train.sh [NPROC] [TARGET_STEPS]
+# 示例: bash scripts/run_method_train.sh 8 10000
+
+NPROC=${1:-8}           # 默认 8 卡
 TARGET_STEPS=${2:-10000}
 SAVE_STEPS=${3:-1000}
 EVAL_EVERY=${4:-1000}
 PATIENCE=${5:-5}
-PROJ_ROOT=/opt/data/private/openvla_icms
+
+# ================= 1. 核心路径修改 (适配 V100 环境) =================
+PROJ_ROOT=/tmp/icms
+cd "${PROJ_ROOT}"
 CFG_PATH=configs/method_icsm_hsw_thermostat.yaml
+
+# 确保 Python 环境路径正确 (如果不确定 conda 路径，可以用 `which python`)
 OPENVLA_ENV=${OPENVLA_ENV:-/root/miniconda3/envs/openvla}
 OPENVLA_PY=${OPENVLA_PY:-${OPENVLA_ENV}/bin/python}
 OPENVLA_TORCHRUN=${OPENVLA_TORCHRUN:-${OPENVLA_ENV}/bin/torchrun}
 
-if [[ ! -x "${OPENVLA_PY}" ]] || [[ ! -x "${OPENVLA_TORCHRUN}" ]]; then
-  echo "[error] openvla env binaries not found under ${OPENVLA_ENV}" >&2
-  exit 1
+# 如果找不到指定环境的 python，尝试使用系统默认的
+if [[ ! -x "${OPENVLA_PY}" ]]; then
+  echo "[warn] Specified env python not found. Using system python: $(which python)"
+  OPENVLA_PY=$(which python)
+  OPENVLA_TORCHRUN=$(which torchrun)
 fi
 
-export PATH=${OPENVLA_ENV}/bin:${PATH}
+export PATH=$(dirname "${OPENVLA_PY}"):${PATH}
 
+# ================= 2. 缓存与日志路径映射 =================
 export HF_HOME=${PROJ_ROOT}/hf_cache
 export TRANSFORMERS_CACHE=${PROJ_ROOT}/hf_cache
 export HF_DATASETS_CACHE=${PROJ_ROOT}/hf_cache
 export TORCH_HOME=${PROJ_ROOT}/torch_cache
-export WANDB_DIR=${PROJ_ROOT}/wandb
+export WANDB_DIR=${PROJ_ROOT}/outputs  # WandB 日志放 outputs 里
 export HF_ENDPOINT=${HF_ENDPOINT:-https://hf-mirror.com}
 export PYTHONUNBUFFERED=1
-export PYTHONPATH=/workspace/openvla:/workspace/openvla/LIBERO:${PYTHONPATH:-}
+
+# 这里的 PYTHONPATH 必须包含当前代码库根目录
+export PYTHONPATH=${PROJ_ROOT}:${PROJ_ROOT}/LIBERO:${PYTHONPATH:-}
+
+# 优化 V100 显存分配
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
-export OMP_NUM_THREADS=${OMP_NUM_THREADS:-8}
-export TF_NUM_INTRAOP_THREADS=${TF_NUM_INTRAOP_THREADS:-8}
-export TF_NUM_INTEROP_THREADS=${TF_NUM_INTEROP_THREADS:-8}
 
-if [[ "${CLEAN_STALE_GPU_PROCS:-0}" == "1" ]]; then
-  pids=$(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader 2>/dev/null | awk -F, '/python/{gsub(/ /, "", $1); print $1}')
-  if [[ -n "${pids}" ]]; then
-    echo "[warn] Killing stale GPU python processes: ${pids}"
-    for p in ${pids}; do
-      kill -9 "$p" 2>/dev/null || true
-    done
-    sleep 1
-  fi
-fi
-
-SERVER_PROFILE=${SERVER_PROFILE:-$(awk -F': *' '$1=="server_profile" {print $2}' ${CFG_PATH} | sed 's/#.*$//' | tr -d '"' | xargs | tail -n 1)}
-SERVER_PROFILE=${SERVER_PROFILE:-4090_1gpu}
+# ================= 3. 硬件配置 (强制 V100 8卡配置) =================
+# 你也可以在 yaml 里写 server_profile: v100_8gpu，这里做个强制兜底
+SERVER_PROFILE="v100_8gpu"
 
 case "${SERVER_PROFILE}" in
-  4090_1gpu)
-    DEFAULT_NPROC=1
-    DEFAULT_BATCH=2
-    DEFAULT_ACCUM=4
-    DEFAULT_PROBE_BATCH=4
-    DEFAULT_THERMO_UPDATE=50
-    DEFAULT_THERMO_WARMUP=100
-    DEFAULT_RLDS_FRAME_CALLS=24
-    DEFAULT_RLDS_TRAJ_THREADS=8
-    DEFAULT_RLDS_READ_THREADS=8
-    ;;
   v100_8gpu)
     DEFAULT_NPROC=8
-    DEFAULT_BATCH=1
-    DEFAULT_ACCUM=8
+    DEFAULT_BATCH=2        # V100 32G 可以试 2，如果是 16G 改成 1
+    DEFAULT_ACCUM=4        # 8卡 * 2Batch * 4Accum = 64 (有效Batch)
     DEFAULT_PROBE_BATCH=4
-    DEFAULT_THERMO_UPDATE=200
+    DEFAULT_THERMO_UPDATE=100
     DEFAULT_THERMO_WARMUP=100
-    DEFAULT_RLDS_FRAME_CALLS=16
-    DEFAULT_RLDS_TRAJ_THREADS=2
-    DEFAULT_RLDS_READ_THREADS=2
+    DEFAULT_RLDS_FRAME_CALLS=8   # 8卡机器 CPU 负载高，调低 worker
+    DEFAULT_RLDS_TRAJ_THREADS=4
+    DEFAULT_RLDS_READ_THREADS=4
     ;;
   *)
-    echo "[error] unknown server_profile='${SERVER_PROFILE}'. use: 4090_1gpu | v100_8gpu" >&2
-    exit 1
+    # 默认回退
+    DEFAULT_NPROC=1
+    DEFAULT_BATCH=2
+    DEFAULT_ACCUM=16
+    DEFAULT_PROBE_BATCH=4
     ;;
 esac
 
@@ -81,64 +73,61 @@ if [[ "${NPROC}" == "auto" ]]; then
   NPROC=${DEFAULT_NPROC}
 fi
 
+# 允许环境变量覆盖默认值
 BATCH_SIZE=${BATCH_SIZE:-${DEFAULT_BATCH}}
 GRAD_ACCUM=${GRAD_ACCUM:-${DEFAULT_ACCUM}}
 PROBE_BATCH_SIZE=${PROBE_BATCH_SIZE:-${DEFAULT_PROBE_BATCH}}
-THERMO_UPDATE=${THERMO_UPDATE:-${DEFAULT_THERMO_UPDATE}}
-THERMO_WARMUP=${THERMO_WARMUP:-${DEFAULT_THERMO_WARMUP}}
-RLDS_FRAME_CALLS=${RLDS_FRAME_CALLS:-${DEFAULT_RLDS_FRAME_CALLS}}
-RLDS_TRAJ_THREADS=${RLDS_TRAJ_THREADS:-${DEFAULT_RLDS_TRAJ_THREADS}}
-RLDS_READ_THREADS=${RLDS_READ_THREADS:-${DEFAULT_RLDS_READ_THREADS}}
 
-if [[ -z "${RESUME_ADAPTER:-}" ]]; then
-  RESUME_ADAPTER=$(ls -1dt ${PROJ_ROOT}/tmp/openvla-7b+libero_spatial_no_noops+b16+lr-0.0002+lora-r16+dropout-0.0--method--image_aug \
-    ${PROJ_ROOT}/tmp/openvla-7b+libero_spatial_no_noops+b32+lr-0.0002+lora-r16+dropout-0.0--method--image_aug 2>/dev/null | head -n 1)
-fi
+# ================= 4. 智能续训逻辑 (支持从头训练) =================
+# 只有当显式指定了 RESUME_ADAPTER 环境变量时，才启用续训
+# 否则默认从头训练 (Fresh Train)
 
-if [[ -z "${RESUME_ADAPTER}" ]] || [[ ! -d "${RESUME_ADAPTER}" ]]; then
-  echo "[error] RESUME_ADAPTER not found. Set env RESUME_ADAPTER=/path/to/adapter" >&2
-  exit 1
-fi
-
-if [[ -z "${RESUME_STEP:-}" ]]; then
+RESUME_ARGS=""
+if [[ -n "${RESUME_ADAPTER:-}" ]] && [[ -d "${RESUME_ADAPTER}" ]]; then
+  echo "[info] Resuming from: ${RESUME_ADAPTER}"
+  
+  # 自动计算 Resume Step
   RESUME_STEP=$("${OPENVLA_PY}" - <<'PY'
 import os, torch
 p = os.environ['RESUME_ADAPTER']
 s = os.path.join(p, 'trainer_state.pt')
-if not os.path.exists(s):
-    print(0)
-else:
+if os.path.exists(s):
     d = torch.load(s, map_location='cpu')
     print(int(d.get('global_step', 0)))
+else:
+    print(0)
 PY
-)
+  )
+  RESUME_ARGS="--resume_adapter_dir ${RESUME_ADAPTER} --resume_global_step ${RESUME_STEP}"
+else
+  echo "[info] No RESUME_ADAPTER specified or found. Starting FRESH training."
+  RESUME_ARGS=""
 fi
 
-echo "[info] resume_adapter=${RESUME_ADAPTER}"
-echo "[info] resume_step=${RESUME_STEP}"
-echo "[info] server_profile=${SERVER_PROFILE}"
-echo "[info] target_steps=${TARGET_STEPS}, save_steps=${SAVE_STEPS}, eval_every=${EVAL_EVERY}, patience=${PATIENCE}"
-echo "[info] nproc=${NPROC}, batch_size=${BATCH_SIZE}, grad_accum=${GRAD_ACCUM}, probe_batch=${PROBE_BATCH_SIZE}, thermostat_update=${THERMO_UPDATE}"
-echo "[info] rlds_frame_calls=${RLDS_FRAME_CALLS}, rlds_traj_threads=${RLDS_TRAJ_THREADS}, rlds_read_threads=${RLDS_READ_THREADS}"
+echo "=================================================="
+echo "Starting Training on ${NPROC} GPUs (${SERVER_PROFILE})"
+echo "Batch Size: ${BATCH_SIZE} | Accum: ${GRAD_ACCUM} | Total BS: $(( NPROC * BATCH_SIZE * GRAD_ACCUM ))"
+echo "Config: ${CFG_PATH}"
+echo "=================================================="
 
+# ================= 5. 启动命令 =================
 "${OPENVLA_TORCHRUN}" --standalone --nnodes 1 --nproc_per_node ${NPROC} vla-scripts/finetune.py \
   --config ${CFG_PATH} \
   --learning_rate 2e-4 \
   --batch_size ${BATCH_SIZE} \
   --grad_accumulation_steps ${GRAD_ACCUM} \
   --probe_batch_size ${PROBE_BATCH_SIZE} \
-  --thermostat_update_interval ${THERMO_UPDATE} \
-  --thermostat_warmup_steps ${THERMO_WARMUP} \
-  --rlds_frame_parallel_calls ${RLDS_FRAME_CALLS} \
-  --rlds_traj_transform_threads ${RLDS_TRAJ_THREADS} \
-  --rlds_traj_read_threads ${RLDS_READ_THREADS} \
+  --thermostat_update_interval ${DEFAULT_THERMO_UPDATE} \
+  --thermostat_warmup_steps ${DEFAULT_THERMO_WARMUP} \
+  --rlds_frame_parallel_calls ${DEFAULT_RLDS_FRAME_CALLS} \
+  --rlds_traj_transform_threads ${DEFAULT_RLDS_TRAJ_THREADS} \
+  --rlds_traj_read_threads ${DEFAULT_RLDS_READ_THREADS} \
   --max_steps ${TARGET_STEPS} \
   --save_steps ${SAVE_STEPS} \
-  --resume_adapter_dir ${RESUME_ADAPTER} \
-  --resume_global_step ${RESUME_STEP} \
   --enable_periodic_eval True \
   --eval_every_steps ${EVAL_EVERY} \
   --eval_num_trials_per_task 1 \
   --early_stopping_enabled True \
   --early_stopping_patience ${PATIENCE} \
-  --early_stopping_min_delta 0.1
+  --early_stopping_min_delta 0.1 \
+  ${RESUME_ARGS}
