@@ -6,8 +6,8 @@ vla_path: /tmp/icms/models/openvla-7b
 cache_dir: /tmp/icms/hf_cache
 
 # 数据集根目录
-data_root_dir: /tmp/icms/data
-probe_root_dir: /tmp/icms/data
+data_root_dir: /tmp/icms/data/modified_libero_rlds
+probe_root_dir: /tmp/icms/data/modified_libero_rlds
 
 # 输出与日志目录
 run_root_dir: /tmp/icms/outputs/runs

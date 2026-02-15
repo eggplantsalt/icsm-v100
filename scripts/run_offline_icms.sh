@@ -9,7 +9,7 @@ NPROC=${1:-1}
 PROJ_ROOT="/tmp/icms"
 cd "${PROJ_ROOT}"
 # 2. 数据集目录 (rlds)
-DATA_ROOT="${PROJ_ROOT}/data"
+DATA_ROOT="${PROJ_ROOT}/data/modified_libero_rlds"
 
 # 3. 模型目录
 MODEL_PATH="${PROJ_ROOT}/models/openvla-7b"
@@ -49,5 +49,4 @@ python -m research.icms.offline_icms \
   --probe_num_parallel_calls 4 \
   --r 128 \
   --epsilon 1e-3 \
-  --probe_dataset_name libero_spatial_no_noops \
-  --load_in_8bit False
+  --probe_dataset_name libero_spatial_no_noops 
